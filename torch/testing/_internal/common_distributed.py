@@ -245,11 +245,14 @@ def requires_world_size(n: int):
     """
     Decorator to request a specific world size for a test. The test harness can
     read this attribute to set the number of ranks to spawn. If there are fewer
-    than ``n`` accelerators available, the test is skipped.
+    than ``n`` devices of the type the test will run on, the test is skipped.
 
-    NOTE: The skip logic is hardware-agnostic and works for any accelerator
-    supported by ``torch.accelerator`` (e.g. CUDA, XPU, HPU, and
-    PrivateUse1-based backends).
+    The skip is evaluated in ``_ensure_processes_spawned``, where the device
+    variant is already resolved, instead of here. ``instantiate_device_type_tests``
+    expands one class into several device variants after this decorator runs, so
+    resolving ``torch.accelerator.device_count()`` at decoration time would judge
+    every variant by the single default accelerator and admit or skip the wrong
+    ones.
 
     Usage:
         @require_world_size(3)
@@ -259,10 +262,7 @@ def requires_world_size(n: int):
 
     def decorator(func):
         func._required_world_size = n
-        available = torch.accelerator.device_count()
-        return unittest.skipUnless(
-            available >= n, f"requires {n} accelerators, found {available}"
-        )(func)
+        return func
 
     return decorator
 
@@ -509,14 +509,11 @@ def requires_multicast_support():
 def evaluate_platform_supports_symm_mem():
     if TEST_CUDA:
         if TEST_WITH_ROCM:
-            # gfx1250-strict is its own offload target. The rocSHMEM build
-            # includes it only for ROCm >= 10.3. See ROCSHMEM_SUPPORTED_ARCH
-            # in caffe2/CMakeLists.txt.
-            gcn_name = torch.cuda.get_device_properties(0).gcnArchName
-            archs = ("gfx942", "gfx950", "gfx1250")
-            if _rocm_version_tuple() >= (10, 3):
-                archs = archs + ("gfx1250-strict",)
-            return gcn_name.split(":", 1)[0] in archs
+            arch_list = ["gfx942", "gfx950", "gfx1250"]
+            for arch in arch_list:
+                if arch in torch.cuda.get_device_properties(0).gcnArchName:
+                    return True
+            return False
         else:
             return True
     elif TEST_XPU:
@@ -2031,7 +2028,18 @@ class MultiProcContinuousTest(TestCase):
         super().setUpClass()
 
     @classmethod
-    def _ensure_processes_spawned(cls):
+    def _required_world_size_for(cls, test_name: str) -> int | None:
+        """``requires_world_size`` stamp on ``test_name``, or ``None``.
+
+        The stamp lives on the test function, so it has to be read back by name;
+        the decorator no longer wraps the function in a skip.
+        """
+        fn = getattr(cls, test_name, None)
+        value = getattr(fn, "_required_world_size", None)
+        return None if value is None else int(value)
+
+    @classmethod
+    def _ensure_processes_spawned(cls, test_name: str | None = None):
         """
         Lazily spawn worker processes on first test run.
         This supports instantiate_device_type_tests which calls setUpClass during
@@ -2053,6 +2061,18 @@ class MultiProcContinuousTest(TestCase):
             # exists yet. This works because device_type properties only
             # access class-level attributes.
             device_type = device_type.fget(cls)
+
+        # Honour requires_world_size against the devices this variant really
+        # has. Doing it here rather than in the decorator lets the check use the
+        # resolved device_type instead of the process-wide default accelerator.
+        if test_name is not None:
+            required = cls._required_world_size_for(test_name)
+            if required is not None:
+                available = torch.get_device_module(device_type).device_count()
+                if available < required:
+                    raise unittest.SkipTest(
+                        f"requires {required} {device_type} devices, found {available}"
+                    )
 
         # Get world_size (handles both class variable and property)
         cls.world_size = cls._get_world_size(device_type)
@@ -2119,8 +2139,10 @@ class MultiProcContinuousTest(TestCase):
         """
         super().setUp()
 
-        # Ensure processes are spawned (lazy initialization for instantiate_device_type_tests)
-        self.__class__._ensure_processes_spawned()
+        # Ensure processes are spawned (lazy initialization for instantiate_device_type_tests).
+        # Pass the test name so requires_world_size can be checked against this
+        # variant's device count.
+        self.__class__._ensure_processes_spawned(self._testMethodName)
 
         # I am the dispatcher
         self.rank = self.MAIN_PROCESS_RANK
